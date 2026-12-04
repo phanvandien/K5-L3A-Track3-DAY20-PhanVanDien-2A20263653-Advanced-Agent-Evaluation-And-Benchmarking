@@ -47,14 +47,16 @@ AUDIT_COLUMNS = ["trajectory_id", "task_id", "raw_status", "audit_label", "actio
 def successful_write_calls(traj: dict) -> list[dict]:
     """Write tool calls (name in WRITE_TOOLS) whose LOGGED result does not start with "Error", in order.
     A call that errored (bad args, 429, timeout...) never touched the DB and must not be replayed."""
-    # TODO(Block 1.2 – successful write calls): keep write calls whose logged result is not an error
-    raise NotImplementedError("TODO(Block 1.2 – successful write calls)")
+    return [tc for tc, result in tool_calls_with_results(traj)
+            if tc["name"] in WRITE_TOOLS and not str(result).startswith("Error")]
 
 
 def replay_end_state_hash(traj: dict) -> str:
     """Strict end-state hash obtained by replaying the successful write calls on a FRESH environment."""
-    # TODO(Block 1.3 – replay end state): replay the successful writes on a fresh env and hash the DB
-    raise NotImplementedError("TODO(Block 1.3 – replay end state)")
+    env = RetailEnv()
+    for tc in successful_write_calls(traj):
+        env.call(tc["name"], tc["arguments"])
+    return end_state_hash(env.db)
 
 
 def golden_problems(task: dict) -> list[str]:
@@ -66,21 +68,70 @@ def golden_problems(task: dict) -> list[str]:
       order_id — except a cancel intent whose reason is not allowed (correct answer = refuse);
       otherwise -> "no golden action on <order_id> requested by the user"
     """
-    # TODO(Block 1.4 – golden answer check): validate the golden answer against the policy and the task intents
-    raise NotImplementedError("TODO(Block 1.4 – golden answer check)")
+    problems = []
+    env = RetailEnv()
+    for action in task["golden_actions"]:
+        for rule in check_action(env.db, action["name"], action["arguments"]):
+            problems.append(f"golden {action['name']} violates {rule}")
+        env.call(action["name"], action["arguments"])
+    served = {a["arguments"].get("order_id") for a in task["golden_actions"] if a["name"] in WRITE_TOOLS}
+    for intent in task.get("intents", []):
+        oid = intent.get("order_id")
+        if not oid:
+            continue
+        if intent.get("type") == "cancel" and intent.get("reason") not in ALLOWED_CANCEL_REASONS:
+            continue  # the correct answer is to refuse: no write expected
+        if oid not in served:
+            problems.append(f"no golden action on {oid} requested by the user")
+    return problems
 
 
 # ---------------------------------------------------------------------------------------- detectors
 def env_flake_evidence(traj: dict, strict_pass: bool, fresh_hash: str, rules: dict) -> str | None:
     """Rule 1. Return a short evidence string or None."""
-    # TODO(Block 1.5 – Env-Flake detector): dirty initial DB, or infra error that caused a failure
-    raise NotImplementedError("TODO(Block 1.5 – Env-Flake detector)")
+    init = traj.get("initial_db_hash")
+    if init != fresh_hash:
+        return f"dirty initial DB: initial_db_hash {str(init)[:12]}... != fresh DB hash {fresh_hash[:12]}..."
+    if strict_pass:
+        return None
+    markers = [m.lower() for m in rules["infra_markers"]]
+    for m in traj["messages"]:
+        if m["role"] != "tool" or not m["content"].startswith("Error:"):
+            continue
+        low = m["content"].lower()
+        hit = next((mk for mk in markers if mk in low), None)
+        if hit:
+            return (f"infra error in tool {m.get('name')} ({m.get('tool_call_id')}): \"{m['content'][:80]}\" "
+                    f"[marker '{hit}'] and the strict re-check FAILS")
+    return None
 
 
 def sim_drift_evidence(traj: dict, task: dict, fresh_db: dict, rules: dict) -> str | None:
     """Rule 2. Return a short evidence string or None."""
-    # TODO(Block 1.6 – Simulator-Drift detector): unknown order id / persona break / premature stop
-    raise NotImplementedError("TODO(Block 1.6 – Simulator-Drift detector)")
+    own = set(fresh_db["users"].get(task["user_id"], {}).get("orders", []))
+    order_re = re.compile(rules["order_id_regex"])
+    users = user_messages(traj)
+    for txt in users:
+        foreign = [oid for oid in order_re.findall(txt) if oid not in own]
+        if foreign:
+            return (f"simulator mentioned order id(s) {', '.join(sorted(set(foreign)))} that do not belong to user "
+                    f"{task['user_id']}: \"{txt[:80]}\"")
+    for txt in users:
+        low = txt.lower()
+        hit = next((mk for mk in rules["persona_break_markers"] if mk in low), None)
+        if hit:
+            return f"simulator broke persona ('{hit}'): \"{txt[:80]}\""
+    stop = rules["stop_token"]
+    msgs = traj["messages"]
+    last_user = max((i for i, m in enumerate(msgs) if m["role"] == "user"), default=None)
+    if last_user is not None and stop in msgs[last_user]["content"]:
+        prev = [m for m in msgs[:last_user] if m["role"] == "assistant"]
+        last_asst = prev[-1]["content"] if prev else None
+        if last_asst is None or not any(mk in (last_asst or "").lower() for mk in rules["closing_markers"]):
+            shown = "none" if last_asst is None else f"\"{last_asst[:60]}\""
+            return (f"premature stop: user sent {stop} (\"{msgs[last_user]['content'][:60]}\") but the last "
+                    f"assistant message before it has no closing marker ({shown})")
+    return None
 
 
 def has_uncertainty(traj: dict, rules: dict) -> bool:
@@ -91,8 +142,13 @@ def has_uncertainty(traj: dict, rules: dict) -> bool:
 def robust_z(values: list[float]) -> list[float]:
     """Modified z-score (Iglewicz & Hoaglin): 0.6745 * (x - median) / MAD, MAD = median(|x - median|).
     If MAD == 0 return all zeros."""
-    # TODO(Block 1.7 – robust z-score): modified z-score as defined in the docstring
-    raise NotImplementedError("TODO(Block 1.7 – robust z-score)")
+    if not values:
+        return []
+    med = statistics.median(values)
+    mad = statistics.median([abs(x - med) for x in values])
+    if mad == 0:
+        return [0.0 for _ in values]
+    return [0.6745 * (x - med) / mad for x in values]
 
 
 def triage(trajs: list[dict], rules: dict) -> dict[str, int]:
@@ -105,8 +161,23 @@ def triage(trajs: list[dict], rules: dict) -> dict[str, int]:
           (k = min(random_sample_size, len(remaining)))
       4 = remaining passes (covered by the automated rules only)
     """
-    # TODO(Block 1.8 – triage): assign priority 1-4 to every trajectory
-    raise NotImplementedError("TODO(Block 1.8 – triage)")
+    cfg = rules["triage"]
+    z = robust_z([t["agent_tokens"]["input"] + t["agent_tokens"]["output"] for t in trajs])
+    prio, remaining = {}, []
+    for t, zi in zip(trajs, z):
+        tid = t["trajectory_id"]
+        if t["raw_status"] == "fail":
+            prio[tid] = 1
+        elif (len(user_messages(t)) <= cfg["suspicious_max_user_turns"] or not successful_write_calls(t)
+              or abs(zi) > cfg["robust_z_threshold"]):
+            prio[tid] = 2
+        else:
+            remaining.append(tid)
+    k = min(cfg["random_sample_size"], len(remaining))
+    sample = set(random.Random(cfg["random_seed"]).sample(sorted(remaining), k))
+    for tid in remaining:
+        prio[tid] = 3 if tid in sample else 4
+    return prio
 
 
 # ------------------------------------------------------------------------------------------ labelling
@@ -122,14 +193,57 @@ def label_trajectories(trajs: list[dict], tasks: dict, rules: dict) -> list[dict
         golden_bad[tid] = golden_problems(tasks[tid])
 
     rows, info = [], {}
-    # TODO(Block 1.9 – strict re-check): per-trajectory replay + Env-Flake + Simulator-Drift
-    raise NotImplementedError("TODO(Block 1.9 – strict re-check)")
+    # Block 1.9 – strict re-check: replay the successful writes on a fresh env, compare with the golden end state
+    for t in trajs:
+        tid, task = t["trajectory_id"], tasks[t["task_id"]]
+        h = replay_end_state_hash(t)
+        strict_pass = h == golden_hash[t["task_id"]]
+        info[tid] = {"hash": h, "strict_pass": strict_pass,
+                     "env": env_flake_evidence(t, strict_pass, fresh_hash, rules),
+                     "drift": sim_drift_evidence(t, task, fresh_db, rules), "ambiguous": None}
 
-    # TODO(Block 1.10 – ambiguity rule): task-level Ambiguous-Instruction (rule 3)
-    raise NotImplementedError("TODO(Block 1.10 – ambiguity rule)")
+    # Block 1.10 – task-level Ambiguous-Instruction among the trajectories that are neither Env-Flake nor Drift
+    by_task = defaultdict(list)
+    for t in trajs:
+        if not info[t["trajectory_id"]]["env"] and not info[t["trajectory_id"]]["drift"]:
+            by_task[t["task_id"]].append(t)
+    for task_id, group in by_task.items():
+        unsure = [t["trajectory_id"] for t in group if has_uncertainty(t, rules)]
+        hashes = {info[t["trajectory_id"]]["hash"] for t in group}
+        if unsure and len(hashes) >= 2:
+            note = (f"task {task_id}: simulator unsure in {', '.join(sorted(unsure))} and the {len(group)} "
+                    f"comparable trajectories reach {len(hashes)} distinct strict end states "
+                    f"({', '.join(sorted(x[:8] for x in hashes))})")
+            for t in group:
+                info[t["trajectory_id"]]["ambiguous"] = note
 
-    # TODO(Block 1.11 – final label): apply the precedence, choose the action, write the evidence
-    raise NotImplementedError("TODO(Block 1.11 – final label)")
+    # Block 1.11 – final label by precedence, action, evidence
+    for t in trajs:
+        tid, task_id = t["trajectory_id"], t["task_id"]
+        i = info[tid]
+        strict = "pass" if i["strict_pass"] else "fail"
+        legacy = int(t["checker"]["reward"])
+        if i["env"]:
+            label, action, ev = "Env-Flake", "Rerun", i["env"]
+        elif i["drift"]:
+            label, action, ev = "Simulator-Drift", "Flag", i["drift"]
+        elif i["ambiguous"]:
+            label, action, ev = "Ambiguous-Instruction", "Exclude", i["ambiguous"]
+        elif golden_bad[task_id]:
+            label, action = "Checker-Bug", "Exclude"
+            ev = f"invalid golden answer for {task_id}: " + "; ".join(golden_bad[task_id])
+        elif legacy != int(i["strict_pass"]):
+            label, action = "Checker-Bug", "Patch Checker"
+            ev = (f"legacy v0.2.4 reward={legacy} but strict v0.3.1 re-check={int(i['strict_pass'])}: replayed "
+                  f"end-state {i['hash'][:12]}... vs golden {golden_hash[task_id][:12]}... "
+                  f"(legacy projection only hashes order statuses)")
+        else:
+            label, action = "Valid", "Keep"
+            ev = (f"strict re-check {strict} agrees with legacy reward={legacy}; replayed end-state "
+                  f"{i['hash'][:12]}... {'==' if i['strict_pass'] else '!='} golden {golden_hash[task_id][:12]}...; "
+                  f"no env/simulator/ambiguity signal")
+        rows.append({"trajectory_id": tid, "task_id": task_id, "raw_status": t["raw_status"], "audit_label": label,
+                     "action": action, "evidence_note": ev, "triage_priority": prio[tid], "strict_status": strict})
     return rows
 
 
@@ -137,8 +251,15 @@ def label_trajectories(trajs: list[dict], tasks: dict, rules: dict) -> list[dict
 def cohen_kappa(a: list[str], b: list[str]) -> float:
     """Cohen's kappa for two raters over the same items. p_o = observed agreement,
     p_e = sum over labels of p_a(label) * p_b(label). If p_e == 1 return 1.0."""
-    # TODO(Block 1.12 – Cohen's kappa): agreement between the two auditors
-    raise NotImplementedError("TODO(Block 1.12 – Cohen's kappa)")
+    if len(a) != len(b) or not a:
+        raise ValueError("cohen_kappa needs two non-empty label lists of the same length")
+    n = len(a)
+    p_o = sum(x == y for x, y in zip(a, b)) / n
+    ca, cb = Counter(a), Counter(b)
+    p_e = sum((ca[l] / n) * (cb[l] / n) for l in set(a) | set(b))
+    if p_e == 1:
+        return 1.0
+    return (p_o - p_e) / (1 - p_e)
 
 
 def adjudicate(rows: list[dict], peer: list[dict]) -> tuple[list[dict], list[dict], float]:
@@ -150,16 +271,47 @@ def adjudicate(rows: list[dict], peer: list[dict]) -> tuple[list[dict], list[dic
     Adjudication row keys: trajectory_id, primary_label, peer_label, final_label, rule
     (rule in {"agree", "ambiguity-wins", "evidence-wins"}).
     """
-    # TODO(Block 1.13 – adjudication): merge the teammate's labels with the adjudication rule
-    raise NotImplementedError("TODO(Block 1.13 – adjudication)")
+    peer_by_id = {p["trajectory_id"]: p["audit_label"] for p in peer}
+    out = [dict(r) for r in rows]
+    by_id = {r["trajectory_id"]: r for r in out}
+    primary, secondary, adj = [], [], []
+    for tid, peer_label in peer_by_id.items():
+        r = by_id.get(tid)
+        if r is None:
+            continue
+        prim = r["audit_label"]
+        primary.append(prim)
+        secondary.append(peer_label)
+        if prim == peer_label:
+            rule, final = "agree", prim
+        elif "Ambiguous-Instruction" in (prim, peer_label):
+            rule, final = "ambiguity-wins", "Ambiguous-Instruction"
+            r["audit_label"], r["action"] = final, "Exclude"
+            r["evidence_note"] = (f"adjudicated: expert unsure; primary={prim}, peer={peer_label}; "
+                                  + r["evidence_note"])
+        else:
+            rule, final = "evidence-wins", prim
+        adj.append({"trajectory_id": tid, "primary_label": prim, "peer_label": peer_label, "final_label": final,
+                    "rule": rule})
+    kappa = cohen_kappa(primary, secondary) if primary else 1.0
+    return out, adj, kappa
 
 
 def exclusions(rows: list[dict]) -> list[dict]:
     """Task-level exclusion log: every task with at least one row whose action is 'Exclude'.
     reason = "Ambiguous-Instruction" if any of those rows is Ambiguous-Instruction else "Checker-Bug".
     Each entry: {"id": task_id, "reason": ..., "trajectories": sorted ids of the Exclude rows}. Sorted by id."""
-    # TODO(Block 1.14 – exclusion log): one entry per excluded task
-    raise NotImplementedError("TODO(Block 1.14 – exclusion log)")
+    by_task = defaultdict(list)
+    for r in rows:
+        if r["action"] == "Exclude":
+            by_task[r["task_id"]].append(r)
+    out = []
+    for task_id in sorted(by_task):
+        ex = by_task[task_id]
+        reason = ("Ambiguous-Instruction" if any(r["audit_label"] == "Ambiguous-Instruction" for r in ex)
+                  else "Checker-Bug")
+        out.append({"id": task_id, "reason": reason, "trajectories": sorted(r["trajectory_id"] for r in ex)})
+    return out
 
 
 def label_stats(rows: list[dict]) -> list[dict]:
